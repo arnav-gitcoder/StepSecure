@@ -103,4 +103,15 @@ class DateTimeHelper {
     final mm = t.minute.toString().padLeft(2, '0');
     return '${t.day} ${_months[t.month - 1]} ${t.year}, $hh:$mm';
   }
+
+  /// "17:41:10" today, "24 Oct" before that.
+  static String shortTime(DateTime time, {DateTime? now}) {
+    final t = time.toLocal();
+    final n = (now ?? DateTime.now()).toLocal();
+    if (t.year != n.year || t.month != n.month || t.day != n.day) {
+      return '${t.day} ${_months[t.month - 1]}';
+    }
+    String two(int v) => v.toString().padLeft(2, '0');
+    return '${two(t.hour)}:${two(t.minute)}:${two(t.second)}';
+  }
 }

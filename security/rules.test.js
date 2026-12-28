@@ -1,269 +1,250 @@
-// Security-rules tests for StepSecure. Run with `npm test` (needs Java 11+).
-// Each test states the attack or mistake it guards against.
+// Security rules tests. Run with `npm test` (needs Java 11 or later).
+// Each test names the attack or mistake it guards against.
 import { readFileSync } from 'node:fs';
 import { test, before, after, beforeEach } from 'node:test';
 import {
-  initializeTestEnvironment,
-  assertSucceeds,
-  assertFails,
+  initializeTestEnvironment, assertSucceeds, assertFails,
 } from '@firebase/rules-unit-testing';
 import {
-  doc, getDoc, setDoc, updateDoc, deleteDoc, addDoc, collection,
-  getDocs, serverTimestamp, Timestamp,
+  doc, getDoc, setDoc, updateDoc, deleteDoc, collection, getDocs,
+  serverTimestamp, Timestamp, writeBatch,
 } from 'firebase/firestore';
-import { ref, get, set } from 'firebase/database';
 
-const ALICE = 'alice';
-const BOB = 'bob';
+const WEARER = 'wearer';
+const CARER = 'carer'; // linked
+const STRANGER = 'stranger'; // signed in, not linked
+const CODE = 'ABCD2345';
+const EXPIRED = 'EXPD2345';
+const minutes = (n) => Timestamp.fromMillis(Date.now() + n * 60000);
 let env;
 
 before(async () => {
   env = await initializeTestEnvironment({
     projectId: 'demo-stepsecure',
     firestore: { rules: readFileSync('firestore.rules', 'utf8'), host: '127.0.0.1', port: 8080 },
-    database: {
-      rules: readFileSync('database.rules.json', 'utf8'),
-      host: '127.0.0.1', port: 9000,
-    },
   });
 });
 after(async () => env?.cleanup());
 
 beforeEach(async () => {
   await env.clearFirestore();
-  await env.clearDatabase();
-  // Seed as the trusted backend would (rules disabled = Admin SDK).
   await env.withSecurityRulesDisabled(async (ctx) => {
-    const fs = ctx.firestore();
-    await setDoc(doc(fs, `users/${ALICE}`), {
-      displayName: 'Alice', role: 'caregiver', createdAt: Timestamp.now(),
-    });
-    await setDoc(doc(fs, `users/${ALICE}/alerts/a1`), {
-      status: 'pending', eventType: 'fall_detected', deviceId: 'dev1',
-      timestamp: Timestamp.now(),
-    });
-    await setDoc(doc(fs, `users/${ALICE}/alerts/a2`), {
-      status: 'acknowledged', timestamp: Timestamp.now(),
-      acknowledgedAt: Timestamp.now(),
-    });
-    await setDoc(doc(fs, `users/${ALICE}/contacts/c1`), {
-      name: 'Mum', phone: '+919876543210', relation: 'Mother',
-      priority: 0, createdAt: Timestamp.now(),
-    });
-    const db = ctx.database();
-    await set(ref(db, `userDevices/${ALICE}/dev1`), { name: 'Wearable' });
-    await set(ref(db, 'sensors/dev1/live'), { accelX: 1, timestamp: Date.now() });
-    await set(ref(db, 'sensors/dev1/status'), { state: 'online', lastHeartbeat: Date.now() });
-    await set(ref(db, 'sensors/dev2/live'), { accelX: 9, timestamp: Date.now() });
+    const db = ctx.firestore();
+    const now = Timestamp.now();
+    await setDoc(doc(db, `users/${CARER}`), { displayName: 'Carer', createdAt: now });
+    await setDoc(doc(db, `users/${CARER}/watching/${WEARER}`), { name: 'Asha', linkedAt: now });
+    await setDoc(doc(db, `users/${CARER}/devices/d1`), { token: 'x'.repeat(20), updatedAt: now });
+    await setDoc(doc(db, `wearers/${WEARER}`), { name: 'Asha', band: 'ok', lastSeen: now });
+    await setDoc(doc(db, `wearers/${WEARER}/caregivers/${CARER}`), { name: 'Carer', code: 'USEDCODE', linkedAt: now });
+    await setDoc(doc(db, `wearers/${WEARER}/alerts/a1`), { type: 'fall', status: 'pending', time: now, receivedAt: now });
+    await setDoc(doc(db, `wearers/${WEARER}/contacts/c1`), { name: 'Ravi', phone: '+919876543210', relation: 'Son', priority: 0 });
+    await setDoc(doc(db, `invites/${CODE}`), { wearerId: WEARER, wearerName: 'Asha', createdAt: now, expiresAt: minutes(10) });
+    await setDoc(doc(db, `invites/${EXPIRED}`), { wearerId: WEARER, wearerName: 'Asha', createdAt: minutes(-30), expiresAt: minutes(-15) });
   });
 });
 
-const alice = () => env.authenticatedContext(ALICE).firestore();
-const bob = () => env.authenticatedContext(BOB).firestore();
+const as = (uid, claims = { email_verified: true }) => env.authenticatedContext(uid, claims).firestore();
 const anon = () => env.unauthenticatedContext().firestore();
+const alertDoc = (db, id = 'a1') => doc(db, `wearers/${WEARER}/alerts/${id}`);
 
-// ---------- Firestore: isolation ----------
+// Links a caregiver the way the app does, with optional changes.
+function redeem(uid, code, { wearer = WEARER, keepCode = false, link = {} } = {}) {
+  const db = as(uid);
+  const batch = writeBatch(db);
+  batch.set(doc(db, `wearers/${wearer}/caregivers/${uid}`), { name: 'New', code, linkedAt: serverTimestamp(), ...link });
+  batch.set(doc(db, `users/${uid}/watching/${wearer}`), { name: 'Asha', linkedAt: serverTimestamp() });
+  if (!keepCode) batch.delete(doc(db, `invites/${code}`));
+  return batch.commit();
+}
 
-test('anonymous users can read nothing', async () => {
-  await assertFails(getDoc(doc(anon(), `users/${ALICE}`)));
-  await assertFails(getDocs(collection(anon(), `users/${ALICE}/alerts`)));
-  await assertFails(getDocs(collection(anon(), `users/${ALICE}/contacts`)));
+// ---------- Who can read what ----------
+
+for (const [who, db] of [['anonymous visitor', anon], ['stranger', () => as(STRANGER)],
+  ['linked caregiver with an unverified email', () => as(CARER, { email_verified: false })]]) {
+  test(`${who} can't read a wearer, alerts or contacts`, async () => {
+    await assertFails(getDoc(doc(db(), `wearers/${WEARER}`)));
+    await assertFails(getDocs(collection(db(), `wearers/${WEARER}/alerts`)));
+    await assertFails(getDocs(collection(db(), `wearers/${WEARER}/contacts`)));
+    await assertFails(getDocs(collection(db(), `wearers/${WEARER}/caregivers`)));
+  });
+}
+
+test('wearer and linked caregiver can read status, alerts and contacts', async () => {
+  for (const uid of [WEARER, CARER]) {
+    await assertSucceeds(getDoc(doc(as(uid), `wearers/${WEARER}`)));
+    await assertSucceeds(getDocs(collection(as(uid), `wearers/${WEARER}/alerts`)));
+    await assertSucceeds(getDocs(collection(as(uid), `wearers/${WEARER}/contacts`)));
+  }
 });
 
-test('another user cannot read Alice profile, alerts or contacts', async () => {
-  await assertFails(getDoc(doc(bob(), `users/${ALICE}`)));
-  await assertFails(getDocs(collection(bob(), `users/${ALICE}/alerts`)));
-  await assertFails(getDocs(collection(bob(), `users/${ALICE}/contacts`)));
+test("a caregiver can't see who the other caregivers are", async () => {
+  await assertFails(getDocs(collection(as(CARER), `wearers/${WEARER}/caregivers`)));
 });
 
-test('owner can read own data', async () => {
-  await assertSucceeds(getDoc(doc(alice(), `users/${ALICE}`)));
-  await assertSucceeds(getDocs(collection(alice(), `users/${ALICE}/alerts`)));
-  await assertSucceeds(getDocs(collection(alice(), `users/${ALICE}/contacts`)));
+test("nobody can read another person's profile, links or push tokens", async () => {
+  for (const path of [`users/${CARER}`, `users/${CARER}/watching/${WEARER}`, `users/${CARER}/devices/d1`]) {
+    await assertFails(getDoc(doc(as(STRANGER), path)));
+    await assertFails(getDoc(doc(as(WEARER), path)));
+    await assertSucceeds(getDoc(doc(as(CARER), path)));
+  }
 });
 
-test('unlisted paths are denied even for the owner', async () => {
-  await assertFails(setDoc(doc(alice(), 'misc/x'), { a: 1 }));
-  await assertFails(setDoc(doc(alice(), `users/${ALICE}/other/x`), { a: 1 }));
+test('unlisted paths are refused', async () => {
+  await assertFails(setDoc(doc(as(WEARER), 'misc/x'), { a: 1 }));
+  await assertFails(setDoc(doc(as(WEARER), `wearers/${WEARER}/other/x`), { a: 1 }));
 });
 
-// ---------- Firestore: profile ----------
+// ---------- Linking ----------
 
-test('new user can create a valid caregiver profile', async () => {
-  await assertSucceeds(setDoc(doc(bob(), `users/${BOB}`), {
-    displayName: 'Bob', phone: '+91 98765 43210', role: 'caregiver',
-    createdAt: serverTimestamp(),
-  }));
+test('a valid code links a caregiver, once', async () => {
+  await assertSucceeds(redeem(STRANGER, CODE));
+  await assertSucceeds(getDoc(doc(as(STRANGER), `wearers/${WEARER}`)));
+  await assertFails(redeem('someone-else', CODE));
 });
 
-test('cannot create a profile for someone else', async () => {
-  await assertFails(setDoc(doc(bob(), 'users/carol'), {
-    displayName: 'Carol', role: 'caregiver', createdAt: serverTimestamp(),
-  }));
+test("a link can't be made with an expired, unknown or kept code", async () => {
+  await assertFails(redeem(STRANGER, EXPIRED));
+  await assertFails(redeem(STRANGER, 'ZZZZ2345'));
+  await assertFails(redeem(STRANGER, CODE, { keepCode: true }));
 });
 
-test('profile cannot grant itself another role or add unknown fields', async () => {
-  await assertFails(setDoc(doc(bob(), `users/${BOB}`), {
-    displayName: 'Bob', role: 'admin', createdAt: serverTimestamp(),
-  }));
-  await assertFails(setDoc(doc(bob(), `users/${BOB}`), {
-    displayName: 'Bob', role: 'caregiver', isAdmin: true, createdAt: serverTimestamp(),
-  }));
+test("a code for one wearer can't open another", async () => {
+  await assertFails(redeem(STRANGER, CODE, { wearer: 'other-wearer' }));
 });
 
-test('profile createdAt cannot be back-dated', async () => {
-  await assertFails(setDoc(doc(bob(), `users/${BOB}`), {
-    displayName: 'Bob', role: 'caregiver', createdAt: Timestamp.fromMillis(0),
-  }));
+test("a caregiver can't add a link for someone else or invent one without a code", async () => {
+  const db = as(STRANGER);
+  await assertFails(setDoc(doc(db, `wearers/${WEARER}/caregivers/${STRANGER}`), { name: 'x', linkedAt: serverTimestamp() }));
+  await assertFails(setDoc(doc(db, `users/${STRANGER}/watching/${WEARER}`), { name: 'x', linkedAt: serverTimestamp() }));
+  await assertFails(redeem(STRANGER, CODE, { link: { admin: true } }));
 });
 
-test('owner can rename but not change role or createdAt; cannot delete', async () => {
-  await assertSucceeds(updateDoc(doc(alice(), `users/${ALICE}`), { displayName: 'Alice B' }));
-  await assertFails(updateDoc(doc(alice(), `users/${ALICE}`), { role: 'admin' }));
-  await assertFails(updateDoc(doc(alice(), `users/${ALICE}`), { createdAt: serverTimestamp() }));
-  await assertFails(deleteDoc(doc(alice(), `users/${ALICE}`)));
+test('codes can be looked up but never listed', async () => {
+  await assertSucceeds(getDoc(doc(as(STRANGER), `invites/${CODE}`)));
+  await assertFails(getDocs(collection(as(STRANGER), 'invites')));
+  await assertFails(getDoc(doc(anon(), `invites/${CODE}`)));
 });
 
-// ---------- Firestore: alerts ----------
-
-test('app cannot create alerts (no fabricated emergencies)', async () => {
-  await assertFails(setDoc(doc(alice(), `users/${ALICE}/alerts/fake`), {
-    status: 'pending', eventType: 'fall_detected', timestamp: serverTimestamp(),
-  }));
-  await assertFails(addDoc(collection(alice(), `users/${ALICE}/alerts`), { status: 'pending' }));
+test('a wearer can create a short-lived code only for themselves', async () => {
+  const make = (uid, code, extra = {}) => setDoc(doc(as(uid), `invites/${code}`), {
+    wearerId: uid, wearerName: 'Asha', createdAt: serverTimestamp(), expiresAt: minutes(15), ...extra,
+  });
+  await assertSucceeds(make(WEARER, 'GDCD2345'));
+  await assertFails(make(STRANGER, 'GDCE2345', { wearerId: WEARER }));
+  await assertFails(make(WEARER, 'GDCF2345', { expiresAt: minutes(600) }));
+  await assertFails(make(WEARER, 'short'));
 });
 
-test('owner can acknowledge a pending alert', async () => {
-  await assertSucceeds(updateDoc(doc(alice(), `users/${ALICE}/alerts/a1`), {
-    status: 'acknowledged', acknowledgedAt: serverTimestamp(),
-  }));
+test("a stranger can't delete a code to block a link", async () => {
+  await assertFails(deleteDoc(doc(as(STRANGER), `invites/${CODE}`)));
+  await assertSucceeds(deleteDoc(doc(as(WEARER), `invites/${CODE}`)));
 });
 
-test('acknowledge must use server time', async () => {
-  await assertFails(updateDoc(doc(alice(), `users/${ALICE}/alerts/a1`), {
-    status: 'acknowledged', acknowledgedAt: Timestamp.fromMillis(1000),
-  }));
+test('either side can end a link, and access stops at once', async () => {
+  const db = as(WEARER);
+  const batch = writeBatch(db);
+  batch.delete(doc(db, `wearers/${WEARER}/caregivers/${CARER}`));
+  batch.delete(doc(db, `users/${CARER}/watching/${WEARER}`));
+  await assertSucceeds(batch.commit());
+  await assertFails(getDoc(doc(as(CARER), `wearers/${WEARER}`)));
 });
 
-test('acknowledge cannot rewrite other alert fields', async () => {
-  await assertFails(updateDoc(doc(alice(), `users/${ALICE}/alerts/a1`), {
-    status: 'acknowledged', acknowledgedAt: serverTimestamp(), eventType: 'other',
-  }));
-  await assertFails(updateDoc(doc(alice(), `users/${ALICE}/alerts/a1`), {
-    status: 'acknowledged', acknowledgedAt: serverTimestamp(), timestamp: Timestamp.fromMillis(1000),
-  }));
+test('a caregiver can leave, a stranger can remove nobody', async () => {
+  await assertFails(deleteDoc(doc(as(STRANGER), `wearers/${WEARER}/caregivers/${CARER}`)));
+  await assertSucceeds(deleteDoc(doc(as(CARER), `wearers/${WEARER}/caregivers/${CARER}`)));
 });
 
-test('cannot un-acknowledge, mark resolved from the app, or re-ack', async () => {
-  await assertFails(updateDoc(doc(alice(), `users/${ALICE}/alerts/a2`), { status: 'pending' }));
-  await assertFails(updateDoc(doc(alice(), `users/${ALICE}/alerts/a1`), { status: 'resolved' }));
-  await assertFails(updateDoc(doc(alice(), `users/${ALICE}/alerts/a2`), {
-    status: 'acknowledged', acknowledgedAt: serverTimestamp(),
-  }));
+// ---------- Alerts ----------
+
+const newAlert = (extra = {}) => ({ type: 'sos', status: 'pending', time: Timestamp.now(), receivedAt: serverTimestamp(), ...extra });
+
+test('only the wearer can raise an alert', async () => {
+  await assertSucceeds(setDoc(alertDoc(as(WEARER), 'n1'), newAlert()));
+  await assertFails(setDoc(alertDoc(as(CARER), 'n2'), newAlert()));
+  await assertFails(setDoc(alertDoc(as(STRANGER), 'n3'), newAlert()));
 });
 
-test('another user cannot acknowledge Alice alerts', async () => {
-  await assertFails(updateDoc(doc(bob(), `users/${ALICE}/alerts/a1`), {
-    status: 'acknowledged', acknowledgedAt: serverTimestamp(),
-  }));
+test('an alert from an offline phone is accepted late', async () => {
+  await assertSucceeds(setDoc(alertDoc(as(WEARER), 'late'), newAlert({ time: minutes(-300) })));
+});
+
+test("an alert can't carry a location, an unknown type or a finished state", async () => {
+  await assertFails(setDoc(alertDoc(as(WEARER), 'b1'), newAlert({ latitude: 28.6 })));
+  await assertFails(setDoc(alertDoc(as(WEARER), 'b2'), newAlert({ type: 'other' })));
+  await assertFails(setDoc(alertDoc(as(WEARER), 'b3'), newAlert({ status: 'acknowledged' })));
+});
+
+const ack = (uid, extra = {}) => ({
+  status: 'acknowledged', acknowledgedBy: uid, acknowledgedByName: 'Carer', acknowledgedAt: serverTimestamp(), ...extra,
+});
+
+test('a linked caregiver can acknowledge, once', async () => {
+  await assertSucceeds(updateDoc(alertDoc(as(CARER)), ack(CARER)));
+  await assertFails(updateDoc(alertDoc(as(CARER)), ack(CARER)));
+});
+
+test("acknowledging can't be faked, back-dated or used to rewrite the alert", async () => {
+  await assertFails(updateDoc(alertDoc(as(STRANGER)), ack(STRANGER)));
+  await assertFails(updateDoc(alertDoc(as(CARER)), ack('someone-else')));
+  await assertFails(updateDoc(alertDoc(as(CARER)), ack(CARER, { acknowledgedAt: Timestamp.fromMillis(1000) })));
+  await assertFails(updateDoc(alertDoc(as(CARER)), ack(CARER, { type: 'sos' })));
+  await assertFails(updateDoc(alertDoc(as(CARER)), { status: 'pending' }));
+});
+
+test('only the wearer can call a false alarm, also after it was acknowledged', async () => {
+  const cancel = { status: 'cancelled', cancelledAt: serverTimestamp() };
+  await assertFails(updateDoc(alertDoc(as(CARER)), cancel));
+  await assertSucceeds(updateDoc(alertDoc(as(CARER)), ack(CARER)));
+  await assertSucceeds(updateDoc(alertDoc(as(WEARER)), cancel));
+  await assertFails(updateDoc(alertDoc(as(CARER)), ack(CARER)));
+});
+
+test('the SMS result must make sense and come from the wearer', async () => {
+  await assertFails(updateDoc(alertDoc(as(CARER)), { contactsReached: 1, contactsTotal: 2 }));
+  await assertFails(updateDoc(alertDoc(as(WEARER)), { contactsReached: 3, contactsTotal: 2 }));
+  await assertSucceeds(updateDoc(alertDoc(as(WEARER)), { contactsReached: 1, contactsTotal: 2 }));
 });
 
 test('alerts can never be deleted from the app', async () => {
-  await assertFails(deleteDoc(doc(alice(), `users/${ALICE}/alerts/a1`)));
-  await assertFails(deleteDoc(doc(alice(), `users/${ALICE}/alerts/a2`)));
+  await assertFails(deleteDoc(alertDoc(as(WEARER))));
+  await assertFails(deleteDoc(alertDoc(as(CARER))));
 });
 
-// ---------- Firestore: contacts ----------
+// ---------- Status, contacts, profile, push tokens ----------
 
-const goodContact = () => ({
-  name: 'Dad', phone: '+14155550123', relation: 'Father', priority: 1,
-  createdAt: serverTimestamp(),
+test("only the wearer's phone can report the band's status, with real times", async () => {
+  const status = { name: 'Asha', band: 'ok', battery: 80, lastSeen: serverTimestamp() };
+  await assertSucceeds(setDoc(doc(as(WEARER), `wearers/${WEARER}`), status));
+  await assertFails(setDoc(doc(as(CARER), `wearers/${WEARER}`), status));
+  await assertFails(setDoc(doc(as(WEARER), `wearers/${WEARER}`), { ...status, lastSeen: minutes(60) }));
+  await assertFails(setDoc(doc(as(WEARER), `wearers/${WEARER}`), { ...status, battery: 500 }));
+  await assertFails(setDoc(doc(as(WEARER), `wearers/${WEARER}`), { ...status, accelX: 1 }));
 });
 
-test('owner can add a valid contact; others cannot add to Alice', async () => {
-  await assertSucceeds(addDoc(collection(alice(), `users/${ALICE}/contacts`), goodContact()));
-  await assertFails(addDoc(collection(bob(), `users/${ALICE}/contacts`), goodContact()));
+test('contacts are checked, and a caregiver can only read them', async () => {
+  const c = (db, id = 'c2') => doc(db, `wearers/${WEARER}/contacts/${id}`);
+  const good = { name: 'Meera', phone: '+14155550123', relation: '', priority: 1 };
+  await assertSucceeds(setDoc(c(as(WEARER)), good));
+  await assertFails(setDoc(c(as(CARER)), good));
+  await assertFails(deleteDoc(c(as(CARER), 'c1')));
+  await assertFails(setDoc(c(as(WEARER)), { ...good, phone: '98765' }));
+  await assertFails(setDoc(c(as(WEARER)), { ...good, name: '' }));
+  await assertFails(setDoc(c(as(WEARER)), { ...good, note: 'x' }));
+  await assertSucceeds(deleteDoc(c(as(WEARER), 'c1')));
 });
 
-test('contact with optional valid email is accepted', async () => {
-  await assertSucceeds(addDoc(collection(alice(), `users/${ALICE}/contacts`),
-    { ...goodContact(), email: 'dad@example.com' }));
+test('a profile can be made at sign-up and grants no extra role', async () => {
+  const fresh = () => as('new', { email_verified: false });
+  const p = { displayName: 'New', createdAt: serverTimestamp() };
+  await assertFails(setDoc(doc(fresh(), 'users/new'), { ...p, role: 'admin' }));
+  await assertFails(setDoc(doc(fresh(), 'users/other'), p));
+  await assertSucceeds(setDoc(doc(fresh(), 'users/new'), p));
+  await assertSucceeds(updateDoc(doc(fresh(), 'users/new'), { displayName: 'Newer' }));
+  await assertFails(updateDoc(doc(fresh(), 'users/new'), { createdAt: serverTimestamp() }));
 });
 
-test('invalid contacts are rejected', async () => {
-  const col = () => collection(alice(), `users/${ALICE}/contacts`);
-  await assertFails(addDoc(col(), { ...goodContact(), phone: '98765' }));
-  await assertFails(addDoc(col(), { ...goodContact(), phone: '+91 98765 43210' })); // not E.164
-  await assertFails(addDoc(col(), { ...goodContact(), name: '' }));
-  await assertFails(addDoc(col(), { ...goodContact(), name: 'x'.repeat(101) }));
-  await assertFails(addDoc(col(), { ...goodContact(), email: 'not-an-email' }));
-  await assertFails(addDoc(col(), { ...goodContact(), priority: 'first' }));
-  await assertFails(addDoc(col(), { ...goodContact(), isAdmin: true }));
-  await assertFails(addDoc(col(), { ...goodContact(), createdAt: Timestamp.fromMillis(0) }));
-});
-
-test('contact update validates data and keeps createdAt', async () => {
-  const c1 = () => doc(alice(), `users/${ALICE}/contacts/c1`);
-  await assertSucceeds(updateDoc(c1(), { name: 'Mother', priority: -1 }));
-  await assertFails(updateDoc(c1(), { phone: 'call me' }));
-  await assertFails(updateDoc(c1(), { createdAt: serverTimestamp() }));
-});
-
-test('owner can delete a contact; others cannot', async () => {
-  await assertFails(deleteDoc(doc(bob(), `users/${ALICE}/contacts/c1`)));
-  await assertSucceeds(deleteDoc(doc(alice(), `users/${ALICE}/contacts/c1`)));
-});
-
-// ---------- Realtime Database ----------
-
-const rtdb = (uid, claims) =>
-  (uid ? env.authenticatedContext(uid, claims) : env.unauthenticatedContext()).database();
-
-test('RTDB: anonymous cannot read anything', async () => {
-  await assertFails(get(ref(rtdb(), 'sensors/dev1/live')));
-  await assertFails(get(ref(rtdb(), `userDevices/${ALICE}`)));
-});
-
-test('RTDB: owner reads linked device but not an unlinked one', async () => {
-  await assertSucceeds(get(ref(rtdb(ALICE), 'sensors/dev1/live')));
-  await assertSucceeds(get(ref(rtdb(ALICE), 'sensors/dev1/status')));
-  await assertFails(get(ref(rtdb(ALICE), 'sensors/dev2/live')));
-});
-
-test('RTDB: another user cannot read Alice device or her device list', async () => {
-  await assertFails(get(ref(rtdb(BOB), 'sensors/dev1/live')));
-  await assertFails(get(ref(rtdb(BOB), `userDevices/${ALICE}`)));
-});
-
-test('RTDB: owner can list her own devices', async () => {
-  await assertSucceeds(get(ref(rtdb(ALICE), `userDevices/${ALICE}`)));
-});
-
-test('RTDB: users cannot link a device to themselves (no device hijacking)', async () => {
-  await assertFails(set(ref(rtdb(BOB), `userDevices/${BOB}/dev1`), { name: 'mine' }));
-  await assertFails(set(ref(rtdb(ALICE), `userDevices/${ALICE}/dev2`), { name: 'mine' }));
-});
-
-test('RTDB: app users cannot write sensor data (no spoofed readings)', async () => {
-  await assertFails(set(ref(rtdb(ALICE), 'sensors/dev1/live'), { accelX: 0, timestamp: Date.now() }));
-});
-
-test('RTDB: device with matching claim can write valid data only', async () => {
-  const dev = rtdb('device-dev1', { deviceId: 'dev1' });
-  await assertSucceeds(set(ref(dev, 'sensors/dev1/live'), {
-    accelX: 0.1, accelY: 0.2, accelZ: 1.0, gyroX: 0, gyroY: 0, gyroZ: 0,
-    accelUnit: 'g', gyroUnit: 'deg/s', prediction: 'normal', timestamp: Date.now(),
-  }));
-  await assertSucceeds(set(ref(dev, 'sensors/dev1/status'), {
-    state: 'online', lastHeartbeat: Date.now(), monitoring: true, battery: 80,
-  }));
-  await assertFails(set(ref(dev, 'sensors/dev1/live'), { prediction: 'maybe', timestamp: Date.now() }));
-  await assertFails(set(ref(dev, 'sensors/dev1/status'), { state: 'online', battery: 500 }));
-  await assertFails(set(ref(dev, 'sensors/dev1/live'), { accelX: 'text', timestamp: Date.now() }));
-  await assertFails(set(ref(dev, 'sensors/dev1/live'), { timestamp: Date.now(), extra: 1 }));
-});
-
-test('RTDB: a device cannot write another device data', async () => {
-  const dev = rtdb('device-dev1', { deviceId: 'dev1' });
-  await assertFails(set(ref(dev, 'sensors/dev2/live'), { accelX: 0, timestamp: Date.now() }));
+test('push tokens belong to their owner', async () => {
+  const token = { token: 't'.repeat(30), updatedAt: serverTimestamp() };
+  await assertSucceeds(setDoc(doc(as(CARER), `users/${CARER}/devices/d2`), token));
+  await assertFails(setDoc(doc(as(STRANGER), `users/${CARER}/devices/d3`), token));
 });
