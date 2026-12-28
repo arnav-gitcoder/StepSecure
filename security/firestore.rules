@@ -1,119 +1,190 @@
 rules_version = '2';
 
-// StepSecure — Cloud Firestore Security Rules
+// StepSecure security rules.
 //
-// Model: every document lives under users/{uid}. A signed-in user can only
-// reach their own subtree. Everything not listed here is denied.
+//   users/{uid}                          a person's own profile
+//   users/{uid}/watching/{wearerId}      wearers a caregiver is linked to
+//   users/{uid}/devices/{id}             push tokens
+//   wearers/{wearerId}                   band status, written by the wearer's phone
+//   wearers/{wearerId}/caregivers/{uid}  who may see this wearer
+//   wearers/{wearerId}/alerts/{id}       falls and SOS
+//   wearers/{wearerId}/contacts/{id}     emergency contacts
+//   invites/{code}                       one-time codes that create a link
 //
-// Alerts are created by the trusted backend (Admin SDK bypasses these rules),
-// never by the app. The app may only move an alert from "pending" to
-// "acknowledged". Nothing is ever deleted from the client.
+// A caregiver gets access only by using a code that the wearer created.
+// Location and motion data have no field here, so they can't be stored.
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // ---------- helpers ----------
-
-    function signedIn() {
-      return request.auth != null;
+    function verified() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+    function isMe(uid) {
+      return verified() && request.auth.uid == uid;
+    }
+    function isCaregiverOf(wearerId) {
+      return verified() && exists(
+        /databases/$(database)/documents/wearers/$(wearerId)/caregivers/$(request.auth.uid));
+    }
+    function incoming() {
+      return request.resource.data;
+    }
+    function changed() {
+      return incoming().diff(resource.data).affectedKeys();
+    }
+    function text(value, min, max) {
+      return value is string && value.size() >= min && value.size() <= max;
     }
 
-    function isOwner(uid) {
-      return signedIn() && request.auth.uid == uid;
-    }
-
-    // Keys present in the incoming document are all in `allowed`.
-    function onlyKeys(allowed) {
-      return request.resource.data.keys().hasOnly(allowed);
-    }
-
-    // The set of fields that differ between the stored and the incoming doc.
-    function changedKeys() {
-      return request.resource.data.diff(resource.data).affectedKeys();
-    }
-
-    function isText(value, minLen, maxLen) {
-      return value is string && value.size() >= minLen && value.size() <= maxLen;
-    }
-
-    // ---------- caregiver profile: users/{uid} ----------
-
-    function validProfile() {
-      return onlyKeys(['displayName', 'phone', 'role', 'createdAt'])
-        && isText(request.resource.data.displayName, 1, 100)
-        && (!('phone' in request.resource.data)
-            || isText(request.resource.data.phone, 5, 25))
-        && request.resource.data.role == 'caregiver';
-    }
+    // ---------- People ----------
 
     match /users/{uid} {
-      allow read: if isOwner(uid);
+      // The profile is saved during sign-up, before the email is verified.
+      allow read: if request.auth != null && request.auth.uid == uid;
+      allow create, update: if request.auth != null && request.auth.uid == uid
+        && incoming().keys().hasOnly(['displayName', 'phone', 'role', 'createdAt'])
+        && text(incoming().displayName, 1, 100)
+        && (!('phone' in incoming()) || text(incoming().phone, 5, 25))
+        // Kept for accounts made by the first version. It grants nothing.
+        && (!('role' in incoming()) || incoming().role == 'caregiver')
+        && (resource == null
+            ? incoming().createdAt == request.time
+            : incoming().createdAt == resource.data.createdAt);
 
-      // createdAt must be the server's clock, so it can't be back-dated.
-      allow create: if isOwner(uid)
-        && validProfile()
-        && request.resource.data.createdAt == request.time;
+      match /watching/{wearerId} {
+        allow read: if isMe(uid);
+        // Only together with a real link. The link rule checks the code.
+        allow create: if isMe(uid)
+          && existsAfter(/databases/$(database)/documents/wearers/$(wearerId)/caregivers/$(uid))
+          && incoming().keys().hasOnly(['name', 'linkedAt'])
+          && text(incoming().name, 1, 100)
+          && incoming().linkedAt == request.time;
+        // The wearer can also end the link.
+        allow delete: if isMe(uid) || isMe(wearerId);
+      }
 
-      // Role and createdAt are immutable after creation.
-      allow update: if isOwner(uid)
-        && validProfile()
-        && request.resource.data.role == resource.data.role
-        && request.resource.data.createdAt == resource.data.createdAt;
+      match /devices/{deviceId} {
+        allow read, delete: if isMe(uid);
+        allow create, update: if isMe(uid)
+          && incoming().keys().hasOnly(['token', 'updatedAt'])
+          && text(incoming().token, 10, 4096)
+          && incoming().updatedAt == request.time;
+      }
+    }
 
-      allow delete: if false;
+    // ---------- One-time codes ----------
 
-      // ---------- alerts: users/{uid}/alerts/{alertId} ----------
-      //
-      // Read-only for the app, except acknowledging.
+    match /invites/{code} {
+      // Whoever knows the code can look it up. Codes can't be listed.
+      allow get: if verified();
+      allow create: if verified()
+        && code.matches('^[A-HJKMNP-Z2-9]{8}$')
+        && incoming().keys().hasOnly(['wearerId', 'wearerName', 'createdAt', 'expiresAt'])
+        && incoming().wearerId == request.auth.uid
+        && text(incoming().wearerName, 1, 100)
+        && incoming().createdAt == request.time
+        && incoming().expiresAt is timestamp
+        && incoming().expiresAt > request.time
+        && incoming().expiresAt <= request.time + duration.value(20, 'm');
+      // The wearer can withdraw it. A caregiver deletes it while using it.
+      allow delete: if isMe(resource.data.wearerId)
+        || (verified() && existsAfter(
+             /databases/$(database)/documents/wearers/$(resource.data.wearerId)/caregivers/$(request.auth.uid)));
+    }
+
+    // ---------- Wearers ----------
+
+    match /wearers/{wearerId} {
+      allow read: if isMe(wearerId) || isCaregiverOf(wearerId);
+      allow create, update: if isMe(wearerId)
+        && incoming().keys().hasOnly(['name', 'band', 'battery', 'lastSeen'])
+        && text(incoming().name, 1, 100)
+        && text(incoming().band, 1, 30)
+        && (!('battery' in incoming())
+            || (incoming().battery is int
+                && incoming().battery >= 0 && incoming().battery <= 100))
+        && incoming().lastSeen == request.time;
+
+      match /caregivers/{uid} {
+        allow read: if isMe(wearerId) || isMe(uid);
+
+        // The code must exist, belong to this wearer, be in date, and be
+        // deleted in the same write, so it works exactly once.
+        function invite(code) {
+          return get(/databases/$(database)/documents/invites/$(code)).data;
+        }
+        allow create: if isMe(uid)
+          && uid != wearerId
+          && incoming().keys().hasOnly(['name', 'code', 'linkedAt'])
+          && text(incoming().name, 1, 100)
+          && text(incoming().code, 8, 8)
+          && incoming().linkedAt == request.time
+          && invite(incoming().code).wearerId == wearerId
+          && invite(incoming().code).expiresAt > request.time
+          && !existsAfter(/databases/$(database)/documents/invites/$(incoming().code));
+        allow delete: if isMe(wearerId) || isMe(uid);
+      }
+
       match /alerts/{alertId} {
-        allow read: if isOwner(uid);
+        allow read: if isMe(wearerId) || isCaregiverOf(wearerId);
 
-        // Alerts come from the backend only. A client that could create
-        // alerts could fabricate emergencies or hide real ones.
-        allow create: if false;
+        // Only the wearer's own phone can raise an alert about the wearer.
+        // `time` may be old, because a phone can be offline when it happens.
+        allow create: if isMe(wearerId)
+          && incoming().keys().hasOnly(['type', 'status', 'time', 'receivedAt'])
+          && incoming().type in ['fall', 'sos']
+          && incoming().status == 'pending'
+          && incoming().time is timestamp
+          && incoming().time <= request.time + duration.value(1, 'h')
+          && incoming().receivedAt == request.time;
 
-        // pending -> acknowledged, touching only those two fields, with the
-        // server's clock. No other edits, no un-acknowledging.
-        allow update: if isOwner(uid)
-          && resource.data.status == 'pending'
-          && request.resource.data.status == 'acknowledged'
-          && changedKeys().hasOnly(['status', 'acknowledgedAt'])
-          && request.resource.data.acknowledgedAt == request.time;
+        function smsResult() {
+          return isMe(wearerId)
+            && changed().hasOnly(['contactsReached', 'contactsTotal'])
+            && incoming().contactsReached is int
+            && incoming().contactsTotal is int
+            && incoming().contactsReached >= 0
+            && incoming().contactsReached <= incoming().contactsTotal
+            && incoming().contactsTotal <= 50;
+        }
+        function falseAlarm() {
+          return isMe(wearerId)
+            && resource.data.status != 'cancelled'
+            && incoming().status == 'cancelled'
+            && changed().hasOnly(['status', 'cancelledAt'])
+            && incoming().cancelledAt == request.time;
+        }
+        function acknowledge() {
+          return isCaregiverOf(wearerId)
+            && resource.data.status == 'pending'
+            && incoming().status == 'acknowledged'
+            && changed().hasOnly(
+                 ['status', 'acknowledgedBy', 'acknowledgedByName', 'acknowledgedAt'])
+            && incoming().acknowledgedBy == request.auth.uid
+            && text(incoming().acknowledgedByName, 1, 100)
+            && incoming().acknowledgedAt == request.time;
+        }
+        allow update: if smsResult() || falseAlarm() || acknowledge();
 
-        // Acknowledging must never delete evidence.
+        // History can't be edited away. Deleting the account removes it,
+        // through the service.
         allow delete: if false;
       }
 
-      // ---------- contacts: users/{uid}/contacts/{contactId} ----------
-      function validContact() {
-        let d = request.resource.data;
-        return onlyKeys(['name', 'phone', 'relation', 'email', 'priority', 'createdAt'])
-          && isText(d.name, 1, 100)
-          && isText(d.relation, 1, 50)
-          // E.164 international number, the format the app stores.
-          && d.phone is string
-          && d.phone.matches('^\\+[1-9][0-9]{7,14}$')
-          && (!('email' in d)
-              || (isText(d.email, 3, 254) && d.email.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$')))
-          && d.priority is int
-          && d.priority > -100000 && d.priority < 100000;
-      }
-
       match /contacts/{contactId} {
-        allow read: if isOwner(uid);
-
-        allow create: if isOwner(uid)
-          && validContact()
-          && request.resource.data.createdAt == request.time;
-
-        allow update: if isOwner(uid)
-          && validContact()
-          && request.resource.data.createdAt == resource.data.createdAt;
-
-        allow delete: if isOwner(uid);
+        allow read: if isMe(wearerId) || isCaregiverOf(wearerId);
+        allow create, update: if isMe(wearerId)
+          && incoming().keys().hasOnly(['name', 'phone', 'relation', 'priority'])
+          && text(incoming().name, 1, 100)
+          && text(incoming().relation, 0, 50)
+          && incoming().phone is string
+          && incoming().phone.matches('^\\+[1-9][0-9]{7,14}$')
+          && incoming().priority is int;
+        allow delete: if isMe(wearerId);
       }
     }
 
-    // Default deny: anything not matched above.
+    // Everything else is refused.
     match /{document=**} {
       allow read, write: if false;
     }
