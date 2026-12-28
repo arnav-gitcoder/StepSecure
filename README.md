@@ -19,6 +19,11 @@ StepSecure is a capstone project by a team of four. The band is built on an ESP3
 
 **Status of 2.0.0:** tested in simulation, not yet with the real band, on a phone or against the live Firebase project. The app defines its own [Bluetooth protocol](docs/band-protocol.md), which still has to be matched with the band's firmware. [Testing](docs/testing.md) lists what was and wasn't checked. Don't rely on it for someone's safety yet.
 
+- [Presentation video](docs/capstone/stepsecure-presentation.mp4) (4:39), with a demonstration of the prototype
+- [Project report](docs/capstone/stepsecure-report.pdf) (93 pages)
+
+Both show the band with the first version of the app, which this version replaces. Signatures, phone numbers, peer ratings and location details are masked, and the administrative pages at the end of the report are left out.
+
 ## How it works
 
 ```
